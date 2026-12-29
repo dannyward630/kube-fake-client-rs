@@ -7,7 +7,7 @@ use crate::utils::{
     deletion_timestamp_equal, ensure_metadata, increment_generation, should_be_deleted,
 };
 use crate::{Error, Result};
-use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, Time};
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, OwnerReference, Time};
 use k8s_openapi::jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -293,6 +293,21 @@ impl TrackerState {
             .filter_map(|(gvr, namespaces)| namespaces.get(namespace).map(|objs| (gvr, objs)))
             .flat_map(|(gvr, objs)| objs.keys().map(move |obj| (gvr.clone(), obj.clone())))
             .collect()
+    }
+
+    /// A dependent can have cluster-scoped owners and owners in its own namespace.
+    /// A new object with the same name does not satisfy an old reference.
+    fn owner_exists(&self, reference: &OwnerReference, namespace: &str) -> bool {
+        self.objects.values().any(|namespaces| {
+            [namespace, ""].into_iter().any(|scope| {
+                namespaces
+                    .get(scope)
+                    .and_then(|objects| objects.get(&reference.name))
+                    .is_some_and(|owner| {
+                        owner.metadata.uid.as_deref() == Some(reference.uid.as_str())
+                    })
+            })
+        })
     }
 
     /// Returns all objects in `self.objects` that list `owner_uid` in their
@@ -1145,9 +1160,10 @@ impl ObjectTracker {
     /// respecting Kubernetes scope rules (cluster-scoped owners scan all
     /// namespaces, namespaced owners scan only their own namespace), removes
     /// them, collects their UIDs, and repeats until no more dependents are
-    /// found. A visited set prevents cycles. A dependent with finalizers is
-    /// marked instead of removed, and its own dependents stay until it goes,
-    /// unless it carries `orphan`, which orphans them now.
+    /// found. A visited set prevents cycles. A dependent with another owner
+    /// keeps only its live references. Otherwise, a dependent with finalizers
+    /// is marked instead of removed, and its own dependents stay until it
+    /// goes, unless it carries `orphan`, which orphans them now.
     fn remove_locked(
         &self,
         state: &mut TrackerState,
@@ -1182,6 +1198,22 @@ impl ObjectTracker {
                 let Some(dep_stored) = state.get(&dep_gvr, &dep_ns, &dep_name) else {
                     continue;
                 };
+                let owners: Vec<_> = dep_stored
+                    .metadata
+                    .owner_references
+                    .iter()
+                    .flatten()
+                    .filter(|owner| owner.uid != uid && state.owner_exists(owner, &dep_ns))
+                    .cloned()
+                    .collect();
+                if !owners.is_empty() {
+                    state.mutate_object(&dep_gvr, &dep_ns, &dep_name, |dep| {
+                        dep.metadata.owner_references = Some(owners);
+                        Ok(true)
+                    })?;
+                    continue;
+                }
+
                 // A dependent with finalizers stays until they are removed, and one
                 // already being deleted is left as it is, as the garbage collector does.
                 if dep_stored

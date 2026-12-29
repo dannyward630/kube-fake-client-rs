@@ -2483,6 +2483,78 @@ mod tests {
         assert!(pods.get("child").await.is_ok());
     }
 
+    #[tokio::test]
+    async fn test_cascade_keeps_child_until_last_owner_is_deleted() {
+        let client = ClientBuilder::new().build().await.unwrap();
+        let pods: kube::Api<Pod> = kube::Api::namespaced(client, "default");
+        let first = create_pod(&pods, pod_named("first", &[])).await;
+        let second = create_pod(&pods, pod_named("second", &[])).await;
+        let child = create_pod(&pods, owned_by(pod_named("child", &[]), &[&first, &second])).await;
+
+        pods.delete("first", &DeleteParams::background())
+            .await
+            .unwrap();
+
+        let kept = pods.get("child").await.unwrap();
+        assert_ne!(
+            kept.metadata.resource_version,
+            child.metadata.resource_version
+        );
+        assert_eq!(
+            kept.metadata.owner_references,
+            Some(vec![second.owner_ref(&()).unwrap()])
+        );
+
+        pods.delete("second", &DeleteParams::background())
+            .await
+            .unwrap();
+        assert!(pods.get_opt("child").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn test_cascade_keeps_only_in_scope_owners_with_matching_uids() {
+        let client = ClientBuilder::new().build().await.unwrap();
+        let pods: kube::Api<Pod> = kube::Api::namespaced(client.clone(), "default");
+        let other_pods: kube::Api<Pod> = kube::Api::namespaced(client.clone(), "other");
+        let nodes: kube::Api<Node> = kube::Api::all(client);
+        let mut node = Node::default();
+        node.metadata.name = Some("node".to_string());
+        let node = nodes.create(&PostParams::default(), &node).await.unwrap();
+        let owner = create_pod(&pods, pod_named("owner", &[])).await;
+        let other = create_pod(&other_pods, pod_named("other", &[])).await;
+        let stale = create_pod(&pods, pod_named("reused", &[])).await;
+        pods.delete("reused", &DeleteParams::default())
+            .await
+            .unwrap();
+        create_pod(&pods, pod_named("reused", &[])).await;
+
+        let mut child = pod_named("child", &["example.com/hold"]);
+        child.metadata.owner_references = Some(vec![
+            owner.owner_ref(&()).unwrap(),
+            other.owner_ref(&()).unwrap(),
+            node.owner_ref(&()).unwrap(),
+            stale.owner_ref(&()).unwrap(),
+        ]);
+        create_pod(&pods, child).await;
+        pods.delete("owner", &DeleteParams::default())
+            .await
+            .unwrap();
+
+        let kept = pods.get("child").await.unwrap();
+        assert!(kept.metadata.deletion_timestamp.is_none());
+        assert_eq!(
+            kept.metadata.owner_references,
+            Some(vec![node.owner_ref(&()).unwrap()])
+        );
+
+        nodes
+            .delete("node", &DeleteParams::default())
+            .await
+            .unwrap();
+        let terminating = pods.get("child").await.unwrap();
+        assert!(terminating.metadata.deletion_timestamp.is_some());
+    }
+
     /// Orphaning removes only the deleted owner's entry.
     #[tokio::test]
     async fn test_orphan_delete_keeps_other_owners() {
