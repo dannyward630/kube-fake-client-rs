@@ -87,11 +87,30 @@ pub(crate) fn apply_field_ownership(
     }
 
     updated_entries.push(new_entry);
+    updated_entries.sort_by(|a, b| managed_fields_key(a).cmp(&managed_fields_key(b)));
 
     ensure_metadata(obj)?;
     obj["metadata"]["managedFields"] = Value::Array(updated_entries);
 
     Ok(())
+}
+
+/// Match kube-apiserver's sortEncodedManagedFields. Unix seconds round
+/// down even before the epoch, and a missing timestamp counts as zero.
+fn managed_fields_key(entry: &Value) -> (&str, i128, &str, &str, &str) {
+    let field = |key: &str| entry[key].as_str().unwrap_or_default();
+    let seconds = entry["time"]
+        .as_str()
+        .and_then(|time| time.parse::<Timestamp>().ok())
+        .map(|t| t.as_nanosecond().div_euclid(1_000_000_000))
+        .unwrap_or_default();
+    (
+        field("operation"),
+        seconds,
+        field("manager"),
+        field("apiVersion"),
+        field("subresource"),
+    )
 }
 
 /// Returns whether an update's `entries` ask to clear the stored ones, which
@@ -105,8 +124,8 @@ pub(crate) fn is_reset(entries: &[ManagedFieldsEntry]) -> bool {
 }
 
 /// Returns whether `new` is `stored` apart from the time and order of its
-/// managed fields. `apply_field_ownership` stamps the time and moves the
-/// applier's entry last on every apply, so neither shows that anything changed.
+/// managed fields. Refreshing the applier's timestamp can change the order
+/// even when the owned fields and their values are identical.
 pub(crate) fn unchanged(new: &Value, stored: &Value) -> bool {
     comparable_entries(new) == comparable_entries(stored)
         && without_managed_fields(new) == without_managed_fields(stored)

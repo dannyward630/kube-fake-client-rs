@@ -35,6 +35,29 @@ mod tests {
     }
 
     #[test]
+    fn apply_orders_managed_fields_like_the_apiserver() {
+        // The new Apply entry precedes every Update regardless of its timestamp.
+        // Within Update, a missing time ties with the whole Unix epoch second.
+        let updates = [
+            json!({"operation":"Update", "manager":"z", "time":"1969-12-31T23:59:59.9Z"}),
+            json!({"operation":"Update", "manager":"b", "apiVersion":"v1", "time":"1970-01-01T00:00:00.9Z"}),
+            json!({"operation":"Update", "manager":"b", "apiVersion":"v1", "subresource":"status"}),
+            json!({"operation":"Update", "manager":"b", "apiVersion":"v2"}),
+            json!({"operation":"Update", "manager":"c", "time":"1970-01-01T01:00:00.1+01:00"}),
+            json!({"operation":"Update", "manager":"a", "time":"1970-01-01T00:00:01Z"}),
+        ];
+        let mut obj = base_object();
+        obj["metadata"]["managedFields"] = Value::Array(updates.iter().rev().cloned().collect());
+        let patch = json!({ "data": { "key1": "value1" } });
+
+        apply_field_ownership(&mut obj, &patch, "applier", false, "v1", "").unwrap();
+
+        let entries = obj["metadata"]["managedFields"].as_array().unwrap();
+        assert_eq!(entries[0]["manager"], "applier");
+        assert_eq!(&entries[1..], updates);
+    }
+
+    #[test]
     fn same_manager_re_apply_updates_entry_without_conflict() {
         let mut obj = base_object();
         let patch1 = json!({ "data": { "key1": "v1" } });
