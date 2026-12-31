@@ -701,6 +701,80 @@ mod tests {
         assert!(result.is_err());
     }
 
+    #[tokio::test]
+    async fn test_create_rejects_body_namespace_mismatch() {
+        let client = ClientBuilder::new().build().await.unwrap();
+        let pods: kube::Api<Pod> = kube::Api::namespaced(client.clone(), "default");
+        let all_pods: kube::Api<Pod> = kube::Api::all(client);
+        let mut pod = Pod::default();
+        pod.metadata.name = Some("test-pod".to_string());
+        pod.metadata.namespace = Some("other".to_string());
+
+        match pods.create(&PostParams::default(), &pod).await {
+            Err(kube::Error::Api(err)) => {
+                assert_eq!(err.code, 400);
+                assert_eq!(err.reason, "BadRequest");
+            }
+            other => panic!("expected 400 BadRequest, got {other:?}"),
+        }
+        assert!(all_pods
+            .list(&ListParams::default())
+            .await
+            .unwrap()
+            .items
+            .is_empty());
+
+        for namespace in [None, Some(String::new())] {
+            pod.metadata.name = Some(format!("test-pod-{}", namespace.is_some()));
+            pod.metadata.namespace = namespace;
+            let created = pods.create(&PostParams::default(), &pod).await.unwrap();
+            assert_eq!(created.metadata.namespace.as_deref(), Some("default"));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_replace_rejects_body_name_or_namespace_mismatch() {
+        let client = ClientBuilder::new().build().await.unwrap();
+        let pods: kube::Api<Pod> = kube::Api::namespaced(client, "default");
+        let pp = PostParams::default();
+        let mut pod = Pod::default();
+        pod.metadata.name = Some("first".to_string());
+        let first = pods.create(&pp, &pod).await.unwrap();
+        pod.metadata.name = Some("second".to_string());
+        let second = pods.create(&pp, &pod).await.unwrap();
+        let labels = Some(BTreeMap::from([(
+            "updated".to_string(),
+            "true".to_string(),
+        )]));
+
+        let mut other_name = second.clone();
+        other_name.metadata.labels = labels.clone();
+        let mut other_namespace = first.clone();
+        other_namespace.metadata.namespace = Some("other".to_string());
+        other_namespace.metadata.labels = labels;
+
+        for invalid in [&other_name, &other_namespace] {
+            match pods.replace("first", &pp, invalid).await {
+                Err(kube::Error::Api(err)) => {
+                    assert_eq!(err.code, 400);
+                    assert_eq!(err.reason, "BadRequest");
+                }
+                other => panic!("expected 400 BadRequest, got {other:?}"),
+            }
+            assert_eq!(pods.get("first").await.unwrap(), first);
+            assert_eq!(pods.get("second").await.unwrap(), second);
+        }
+
+        let mut without_namespace = first.clone();
+        without_namespace.metadata.namespace = None;
+        assert_eq!(
+            pods.replace("first", &pp, &without_namespace)
+                .await
+                .unwrap(),
+            first
+        );
+    }
+
     /// Test that namespace is not set on cluster-scoped resources even if provided
     #[tokio::test]
     async fn test_cluster_scoped_ignores_namespace() {

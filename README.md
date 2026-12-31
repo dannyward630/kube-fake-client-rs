@@ -18,7 +18,7 @@
 - **Resource versions:** Assign versions automatically and return conflicts for stale writes.
 - **Finalizers:** Deleting an object with finalizers sets `deletionTimestamp` and keeps it until an update removes the last finalizer. Owner-reference cascade follows the same rule for each dependent. An `Orphan` delete, or a delete of an object that carries the `orphan` finalizer, removes the object from its dependents' `ownerReferences` at once and does not wait for other finalizers. `Orphan` is the default for `batch/v1` Jobs and `v1` ReplicationControllers, as on kube-apiserver, unless cascade or namespace deletion reaches them.
 - **Namespace deletion:** Deleting a Namespace marks it `Terminating` and deletes everything in it. The Namespace is removed once it is empty and has no finalizers. Creating objects in a terminating namespace returns 403 Forbidden; objects loaded with `with_object` or fixtures are still stored.
-- **Namespace scope:** Keep namespaced resources isolated while also supporting cluster-scoped resources.
+- **Namespace scope:** Keep namespaced resources isolated while also supporting cluster-scoped resources. Create and replace default an omitted namespace to the request URL namespace. A conflicting namespace, or a replace with a mismatched name, returns 400 BadRequest.
 - **Selectors and indexes:** Filter with Kubernetes label and field selector syntax, including custom indexes.
 - **Custom resources:** Register custom resource types and use them through `Api<K>`.
 

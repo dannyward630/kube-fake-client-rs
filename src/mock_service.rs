@@ -205,6 +205,36 @@ impl MockService {
             .map(|s| s.to_string())
     }
 
+    /// Default a namespaced request body to the URL namespace, or clear it
+    /// on a cluster-scoped request, as kube-apiserver does.
+    fn reconcile_body_namespace(obj: &mut Value, namespace: &str) -> Result<(), &'static str> {
+        let Some(metadata) = obj.get_mut("metadata").and_then(Value::as_object_mut) else {
+            return Ok(());
+        };
+        let body_namespace = match metadata.get("namespace") {
+            None | Some(Value::Null) => "",
+            Some(Value::String(value)) => value.as_str(),
+            Some(_) => return Ok(()), // Invalid metadata is handled by the tracker.
+        };
+
+        match (namespace, body_namespace) {
+            ("", _) => {
+                metadata.remove("namespace");
+            }
+            (_, "") => {
+                metadata.insert(
+                    "namespace".to_string(),
+                    Value::String(namespace.to_string()),
+                );
+            }
+            (expected, actual) if expected != actual => {
+                return Err("the namespace of the provided object does not match the namespace sent on the request");
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// Check the query before `PatchParams` collapses an omitted `force` and `force=false`.
     fn validate_patch_force(patch_type: PatchType, query: Option<&str>) -> Result<(), Error> {
         if patch_type == PatchType::ApplyPatch {
@@ -934,6 +964,10 @@ impl MockService {
 
         handle_error!(self.client.validate_verb(&gvk, "create"));
 
+        if let Err(message) = Self::reconcile_body_namespace(&mut obj, &namespace) {
+            return Self::bad_request_response(message);
+        }
+
         let created = if let Some(ref interceptors) = self.client.interceptors {
             if let Some(ref create_interceptor) = interceptors.create {
                 let ctx = interceptor::CreateContext {
@@ -993,6 +1027,22 @@ impl MockService {
         let gvk = extract_gvk(&obj)?;
 
         handle_error!(self.client.validate_verb(&gvk, "update"));
+
+        if let Err(message) = Self::reconcile_body_namespace(&mut obj, &namespace) {
+            return Self::bad_request_response(message);
+        }
+
+        let Some(body_name) = Self::extract_object_name(&obj).filter(|name| !name.is_empty())
+        else {
+            return Self::bad_request_response(&format!(
+                "the name of the object ({name} based on URL) was undeterminable: name must be provided"
+            ));
+        };
+        if &body_name != name {
+            return Self::bad_request_response(&format!(
+                "the name of the object ({body_name}) does not match the name on the URL ({name})"
+            ));
+        }
 
         let updated = if let Some(ref interceptors) = self.client.interceptors {
             if is_status {
