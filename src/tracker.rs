@@ -619,6 +619,13 @@ impl ObjectTracker {
         if meta.generation.is_none() && generation::sets_on_create(gvk) {
             meta.generation = Some(1);
         }
+        if generation::is_daemon_set(gvk) {
+            // Seeding preserves any explicit value without running admission.
+            meta.annotations
+                .get_or_insert_default()
+                .entry(generation::DAEMON_SET_TEMPLATE_GENERATION.to_string())
+                .or_insert_with(|| "1".to_string());
+        }
         object["metadata"] = serde_json::to_value(&meta)?;
 
         let stored = StoredObject {
@@ -667,6 +674,11 @@ impl ObjectTracker {
                 "{} \"{name}\" is invalid: metadata.generation: Invalid value: {negative}: must be greater than or equal to 0",
                 gvk.kind
             )));
+        }
+
+        if generation::is_daemon_set(gvk) {
+            let supplied = generation::daemon_set_template_generation(&meta)?;
+            generation::set_daemon_set_template_generation(&mut meta, supplied.unwrap_or(1).max(1));
         }
 
         let mut state = self.state.write().expect("lock poisoned");
@@ -782,6 +794,12 @@ impl ObjectTracker {
         let meta = self.extract_metadata(&object)?;
         let name = Self::extract_name(&meta)?;
 
+        let is_daemon_set = generation::is_daemon_set(gvk);
+        if is_daemon_set {
+            // Decode the request before restoring the server-owned value or status metadata.
+            generation::daemon_set_template_generation(&meta)?;
+        }
+
         let mut state = self.state.write().expect("lock poisoned");
         let existing = state
             .get(gvr, namespace, &name)
@@ -820,6 +838,19 @@ impl ObjectTracker {
         let mut new_meta = self.extract_metadata(&object)?;
         let bumps_generation = !is_status
             && generation::bumps_on_update(gvk, &existing, &existing_meta, &object, &new_meta);
+        if is_daemon_set && !is_status {
+            // A fixture can contain a value that admission would never persist.
+            let stored = generation::daemon_set_template_generation(&existing_meta)
+                .ok()
+                .flatten()
+                .unwrap_or(1);
+            let template_changed =
+                existing.pointer("/spec/template") != object.pointer("/spec/template");
+            generation::set_daemon_set_template_generation(
+                &mut new_meta,
+                stored.wrapping_add(i64::from(template_changed)),
+            );
+        }
         if !is_status {
             new_meta.managed_fields = match new_meta.managed_fields.take() {
                 None => existing_meta.managed_fields,

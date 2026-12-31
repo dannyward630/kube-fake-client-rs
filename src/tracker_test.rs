@@ -43,6 +43,32 @@ mod tests {
     }
 
     #[test]
+    fn daemon_set_template_generation_defaults_only_missing_seed_values() {
+        let tracker = ObjectTracker::default();
+        let gvr = GVR::new("apps", "v1", "daemonsets");
+        let gvk = GVK::new("apps", "v1", "DaemonSet");
+        let annotation = "deprecated.daemonset.template.generation";
+        for (name, preset, expected) in [
+            ("default", None, "1"),
+            ("zero", Some("0"), "0"),
+            ("preset", Some("7"), "7"),
+            ("invalid", Some("invalid"), "invalid"),
+        ] {
+            let mut object = json!({
+                "apiVersion": "apps/v1",
+                "kind": "DaemonSet",
+                "metadata": { "name": name }
+            });
+            if let Some(value) = preset {
+                object["metadata"]["annotations"] = json!({ (annotation): value });
+            }
+            let stored = tracker.add(&gvr, &gvk, object, "default").unwrap();
+            assert_eq!(stored["metadata"]["annotations"][annotation], expected);
+            assert_eq!(tracker.get(&gvr, "default", name).unwrap(), stored);
+        }
+    }
+
+    #[test]
     fn test_add_sets_globally_increasing_resource_version() {
         let tracker = ObjectTracker::default();
         let gvr = GVR::new("", "v1", "pods");

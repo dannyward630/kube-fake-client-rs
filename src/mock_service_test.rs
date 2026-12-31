@@ -7,7 +7,9 @@ mod tests {
     use std::collections::BTreeMap;
 
     use crate::ClientBuilder;
-    use k8s_openapi::api::apps::v1::{Deployment, DeploymentSpec, ReplicaSetSpec, StatefulSetSpec};
+    use k8s_openapi::api::apps::v1::{
+        DaemonSet, Deployment, DeploymentSpec, ReplicaSetSpec, StatefulSetSpec,
+    };
     use k8s_openapi::api::batch::v1::Job;
     use k8s_openapi::api::core::v1::{ConfigMap, Namespace, Node, Pod, ReplicationController};
     use k8s_openapi::api::rbac::v1::ClusterRole;
@@ -25,6 +27,147 @@ mod tests {
     /// Returns a `spec`, which some kinds stopped leaving optional in v1_37.
     fn spec_of<S>(spec: impl Into<Option<S>>) -> S {
         spec.into().unwrap()
+    }
+
+    const TEMPLATE_GENERATION: &str = "deprecated.daemonset.template.generation";
+
+    fn daemon_set(name: &str, generation: Option<&str>) -> DaemonSet {
+        let annotations = generation
+            .map(|value| BTreeMap::from([(TEMPLATE_GENERATION.to_string(), value.to_string())]));
+        serde_json::from_value(json!({
+            "metadata": { "name": name, "annotations": annotations },
+            "spec": {
+                "selector": { "matchLabels": { "app": "agent" } },
+                "template": {
+                    "metadata": { "labels": { "app": "agent" } },
+                    "spec": { "containers": [{ "name": "agent", "image": "agent:v1" }] }
+                }
+            }
+        }))
+        .unwrap()
+    }
+
+    fn daemon_set_generations(object: &DaemonSet) -> (&str, i64) {
+        (
+            &object.metadata.annotations.as_ref().unwrap()[TEMPLATE_GENERATION],
+            object.metadata.generation.unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn daemon_set_template_generation_on_create_and_update() {
+        let client = ClientBuilder::new().build().await.unwrap();
+        let sets: kube::Api<DaemonSet> = kube::Api::namespaced(client, "default");
+        let post = PostParams::default();
+        let patch = PatchParams::default();
+        for (name, supplied, expected) in [
+            ("default", None, "1"),
+            ("negative", Some("-2"), "1"),
+            ("zero", Some("0"), "1"),
+            ("preset", Some("5"), "5"),
+        ] {
+            let created = sets
+                .create(&post, &daemon_set(name, supplied))
+                .await
+                .unwrap();
+            assert_eq!(daemon_set_generations(&created), (expected, 1));
+        }
+
+        let changed_template = sets.patch("preset", &patch, &Patch::Merge(json!({
+            "metadata": { "annotations": { (TEMPLATE_GENERATION): "200", "note": "keep" } },
+            "spec": { "template": { "spec": { "containers": [{ "name": "agent", "image": "agent:v2" }] } } }
+        }))).await.unwrap();
+        assert_eq!(daemon_set_generations(&changed_template), ("6", 2));
+        assert_eq!(
+            changed_template.metadata.annotations.as_ref().unwrap()["note"],
+            "keep"
+        );
+
+        let changed_spec = sets
+            .patch(
+                "preset",
+                &patch,
+                &Patch::Merge(json!({
+                    "spec": { "minReadySeconds": 2 }
+                })),
+            )
+            .await
+            .unwrap();
+        assert_eq!(daemon_set_generations(&changed_spec), ("6", 3));
+
+        let mut replaced = changed_spec.clone();
+        replaced
+            .metadata
+            .annotations
+            .as_mut()
+            .unwrap()
+            .remove(TEMPLATE_GENERATION);
+        let replaced = sets.replace("preset", &post, &replaced).await.unwrap();
+        assert_eq!(replaced, changed_spec);
+
+        let ignored = sets
+            .patch(
+                "preset",
+                &patch,
+                &Patch::Merge(json!({
+                    "metadata": { "annotations": { (TEMPLATE_GENERATION): "23" } }
+                })),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ignored, changed_spec);
+    }
+
+    #[tokio::test]
+    async fn daemon_set_template_generation_rejects_invalid_writes() {
+        let client = ClientBuilder::new().build().await.unwrap();
+        let sets: kube::Api<DaemonSet> = kube::Api::namespaced(client, "default");
+        let post = PostParams::default();
+        let assert_invalid_request = |error| {
+            let kube::Error::Api(status) = error else {
+                panic!("expected API error, got {error:?}")
+            };
+            assert_eq!(status.code, 422);
+            assert!(status.message.contains(TEMPLATE_GENERATION));
+        };
+
+        for invalid in ["", "1.5", "9223372036854775808"] {
+            let error = sets
+                .create(&post, &daemon_set("bad", Some(invalid)))
+                .await
+                .unwrap_err();
+            assert_invalid_request(error);
+            assert!(sets.get_opt("bad").await.unwrap().is_none());
+        }
+
+        let created = sets
+            .create(&post, &daemon_set("agent", None))
+            .await
+            .unwrap();
+        let mut invalid = created.clone();
+        invalid
+            .metadata
+            .annotations
+            .as_mut()
+            .unwrap()
+            .insert(TEMPLATE_GENERATION.to_string(), "bad".to_string());
+        assert_invalid_request(sets.replace("agent", &post, &invalid).await.unwrap_err());
+
+        let patch = Patch::Merge(json!({
+            "metadata": { "annotations": { (TEMPLATE_GENERATION): "bad" } },
+            "status": { "currentNumberScheduled": 1 }
+        }));
+        assert_invalid_request(
+            sets.patch("agent", &PatchParams::default(), &patch)
+                .await
+                .unwrap_err(),
+        );
+        assert_invalid_request(
+            sets.patch_status("agent", &PatchParams::default(), &patch)
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(sets.get("agent").await.unwrap(), created);
     }
 
     // ============================================================================

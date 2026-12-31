@@ -1,9 +1,10 @@
-//! Which kinds use `metadata.generation`, and which updates bump it.
+//! Rules for `metadata.generation` and the DaemonSet template generation.
 //!
 //! kube-apiserver decides this per kind, in each resource strategy's
 //! `PrepareForCreate` and `PrepareForUpdate`. Kinds with neither leave it unset.
 
 use crate::discovery::Discovery;
+use crate::error::{Error, Result};
 use crate::tracker::GVK;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use serde_json::Value;
@@ -54,6 +55,34 @@ const SETS_ON_CREATE: &[(&str, &str)] = &[
 
 fn is_kind(gvk: &GVK, group: &str, kind: &str) -> bool {
     gvk.group == group && gvk.kind == kind
+}
+
+pub(crate) const DAEMON_SET_TEMPLATE_GENERATION: &str = "deprecated.daemonset.template.generation";
+
+pub(crate) fn is_daemon_set(gvk: &GVK) -> bool {
+    gvk.version == "v1" && is_kind(gvk, "apps", "DaemonSet")
+}
+
+/// Reads the annotation that apps/v1 uses to serialize the internal generation.
+pub(crate) fn daemon_set_template_generation(meta: &ObjectMeta) -> Result<Option<i64>> {
+    meta.annotations
+        .as_ref()
+        .and_then(|annotations| annotations.get(DAEMON_SET_TEMPLATE_GENERATION))
+        .map(|value| {
+            value.parse().map_err(|_| {
+                Error::InvalidRequest(format!(
+                    "metadata.annotations[{DAEMON_SET_TEMPLATE_GENERATION}]: expected a signed 64-bit integer, got {value:?}"
+                ))
+            })
+        })
+        .transpose()
+}
+
+pub(crate) fn set_daemon_set_template_generation(meta: &mut ObjectMeta, value: i64) {
+    meta.annotations.get_or_insert_default().insert(
+        DAEMON_SET_TEMPLATE_GENERATION.to_string(),
+        value.to_string(),
+    );
 }
 
 /// Returns whether creating `gvk` sets `generation` to 1. A kind unknown to
