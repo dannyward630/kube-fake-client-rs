@@ -15,6 +15,7 @@
 - **`kube::Api<K>` operations:** Create, get, list, update, patch, and delete resources through the usual API.
 - **Status subresources:** Keep spec and status updates separate for built-in kinds that have a status subresource, and for custom resources you register.
 - **Scale subresources:** Read and change replica counts through `/scale` for Deployments, ReplicaSets, StatefulSets and ReplicationControllers.
+- **Generated names:** Create resources with `metadata.generateName` to receive a name with a five-character suffix. An explicit `metadata.name` takes precedence.
 - **Resource versions:** Assign versions automatically and return conflicts for stale writes.
 - **Finalizers:** Deleting an object with finalizers sets `deletionTimestamp` and keeps it until an update removes the last finalizer. Owner-reference cascade follows the same rule for each dependent. An `Orphan` delete, or a delete of an object that carries the `orphan` finalizer, removes the object from its dependents' `ownerReferences` at once and does not wait for other finalizers. `Orphan` is the default for `batch/v1` Jobs and `v1` ReplicationControllers, as on kube-apiserver, unless cascade or namespace deletion reaches them.
 - **Namespace deletion:** Deleting a Namespace marks it `Terminating` and deletes everything in it. The Namespace is removed once it is empty and has no finalizers. Creating objects in a terminating namespace returns 403 Forbidden; objects loaded with `with_object` or fixtures are still stored.

@@ -18,6 +18,26 @@ use tracing::{debug, trace};
 const ORPHAN_FINALIZER: &str = "orphan";
 const FOREGROUND_FINALIZER: &str = "foregroundDeletion";
 
+const MAX_GENERATED_NAME_ATTEMPTS: usize = 8;
+const GENERATED_NAME_SUFFIX_LENGTH: usize = 5;
+const GENERATED_NAME_MAX_LENGTH: usize = 63;
+const GENERATED_NAME_ALPHABET: &[u8] = b"bcdfghjklmnpqrstvwxz2456789";
+
+fn generate_name(prefix: &str) -> String {
+    let mut end = prefix
+        .len()
+        .min(GENERATED_NAME_MAX_LENGTH - GENERATED_NAME_SUFFIX_LENGTH);
+    while !prefix.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut name = prefix[..end].to_string();
+    name.extend((0..GENERATED_NAME_SUFFIX_LENGTH).map(|_| {
+        let index = rand::random_range(0..GENERATED_NAME_ALPHABET.len());
+        char::from(GENERATED_NAME_ALPHABET[index])
+    }));
+    name
+}
+
 #[allow(clippy::upper_case_acronyms)]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct GVR {
@@ -259,6 +279,24 @@ impl TrackerState {
 
     fn contains(&self, gvr: &GVR, namespace: &str, name: &str) -> bool {
         self.get(gvr, namespace, name).is_some()
+    }
+
+    /// Generate another candidate when a name is already in use. The caller
+    /// handles a collision on the last attempt like any other duplicate.
+    fn generate_name(
+        &self,
+        gvr: &GVR,
+        namespace: &str,
+        mut next_name: impl FnMut() -> String,
+    ) -> String {
+        let mut name = next_name();
+        for _ in 1..MAX_GENERATED_NAME_ATTEMPTS {
+            if !self.contains(gvr, namespace, &name) {
+                break;
+            }
+            name = next_name();
+        }
+        name
     }
 
     fn list(&self, gvr: &GVR, namespace: Option<&str>) -> Vec<Value> {
@@ -647,7 +685,18 @@ impl ObjectTracker {
         self.validate_namespace_scope(gvk, namespace)?;
 
         let mut meta = self.extract_metadata(&object)?;
-        let name = Self::extract_name(&meta)?;
+        let mut state = self.state.write().expect("lock poisoned");
+        let name = match meta.name.as_deref().filter(|name| !name.is_empty()) {
+            Some(name) => name.to_string(),
+            None => {
+                let prefix = meta
+                    .generate_name
+                    .as_deref()
+                    .filter(|prefix| !prefix.is_empty())
+                    .ok_or_else(|| Error::InvalidRequest("Object name is required".to_string()))?;
+                state.generate_name(gvr, namespace, || generate_name(prefix))
+            }
+        };
 
         // Validate resource version not set for create
         if meta
@@ -668,8 +717,6 @@ impl ObjectTracker {
                 gvk.kind
             )));
         }
-
-        let mut state = self.state.write().expect("lock poisoned");
 
         // kube-apiserver's NamespaceLifecycle admission. `add` skips it, as
         // seeding bypasses admission.
@@ -702,6 +749,7 @@ impl ObjectTracker {
             });
         }
 
+        meta.name = Some(name.clone());
         meta.resource_version = Some(state.next_resource_version());
         ensure_metadata(&mut meta, namespace);
 
@@ -1281,5 +1329,40 @@ impl Default for ObjectTracker {
     /// `FakeClient` or `ClientBuilder` to share the registry.
     fn default() -> Self {
         Self::new(Arc::new(ResourceRegistry::new()))
+    }
+}
+
+#[cfg(test)]
+mod generate_name_tests {
+    use super::*;
+
+    #[test]
+    fn test_generate_name_retries_an_existing_name() {
+        let tracker = ObjectTracker::default();
+        let gvr = GVR::new("", "v1", "pods");
+        let gvk = GVK::new("", "v1", "Pod");
+        tracker
+            .add(
+                &gvr,
+                &gvk,
+                serde_json::json!({ "metadata": { "name": "web-bcdfg" } }),
+                "default",
+            )
+            .unwrap();
+
+        let state = tracker.state.read().unwrap();
+        let mut candidates = ["web-bcdfg", "web-hjklm"].into_iter();
+        let name = state.generate_name(&gvr, "default", || {
+            candidates.next().expect("two attempts").to_string()
+        });
+        assert_eq!(name, "web-hjklm");
+
+        let mut attempts = 0;
+        let name = state.generate_name(&gvr, "default", || {
+            attempts += 1;
+            "web-bcdfg".to_string()
+        });
+        assert_eq!(name, "web-bcdfg");
+        assert_eq!(attempts, 8);
     }
 }

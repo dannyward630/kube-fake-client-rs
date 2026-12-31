@@ -701,6 +701,52 @@ mod tests {
         assert!(result.is_err());
     }
 
+    #[tokio::test]
+    async fn test_create_with_generate_name() {
+        let client = ClientBuilder::new().build().await.unwrap();
+        let pods: kube::Api<Pod> = kube::Api::namespaced(client, "default");
+        let pp = PostParams::default();
+        let mut pod = Pod::default();
+        pod.metadata.generate_name = Some("web-".to_string());
+
+        for name in [None, Some(String::new())] {
+            pod.metadata.name = name;
+            let created = pods.create(&pp, &pod).await.unwrap();
+            let name = created.metadata.name.as_deref().unwrap();
+            let suffix = name.strip_prefix("web-").unwrap();
+            assert_eq!(suffix.len(), 5);
+            assert!(suffix
+                .bytes()
+                .all(|byte| b"bcdfghjklmnpqrstvwxz2456789".contains(&byte)));
+            assert_eq!(pods.get(name).await.unwrap(), created);
+        }
+
+        pod.metadata.name = Some("explicit".to_string());
+        let explicit = pods.create(&pp, &pod).await.unwrap();
+        assert_eq!(explicit.metadata.name.as_deref(), Some("explicit"));
+        match pods.create(&pp, &pod).await {
+            Err(kube::Error::Api(err)) => assert_eq!(err.code, 409),
+            other => panic!("expected 409 AlreadyExists, got {other:?}"),
+        }
+
+        pod.metadata.name = None;
+        let long_prefix = "abc".repeat(25);
+        pod.metadata.generate_name = Some(long_prefix.clone());
+        let created = pods.create(&pp, &pod).await.unwrap();
+        let name = created.metadata.name.as_deref().unwrap();
+        assert_eq!(name.len(), 63);
+        assert!(name.starts_with(&long_prefix[..58]));
+
+        pod.metadata.generate_name = None;
+        match pods.create(&pp, &pod).await {
+            Err(kube::Error::Api(err)) => {
+                assert_eq!(err.code, 422);
+                assert_eq!(err.message, "Object name is required");
+            }
+            other => panic!("expected 422 Invalid, got {other:?}"),
+        }
+    }
+
     /// Test that namespace is not set on cluster-scoped resources even if provided
     #[tokio::test]
     async fn test_cluster_scoped_ignores_namespace() {
